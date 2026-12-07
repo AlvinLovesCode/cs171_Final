@@ -1,10 +1,10 @@
 import json
 import socket
 import sys
-from config import HOST, PORTS
+from config import host, ports
 
-def send_command(node_id:int, paytload:dict):
-    with socket.create_connection((HOST, PORTS[node_id], timeout = 5) as sock):
+def send_command(node_id:int, payload:dict):
+    with socket.create_connection((HOST, PORTS[node_id]), timeout = 5 as sock):
         sock.sendall((json.dumps(payload) + "\n").encode())
 
 if __name__ == "__main__":
