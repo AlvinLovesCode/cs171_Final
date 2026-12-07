@@ -75,9 +75,22 @@ class StudentNode:
             else:
                 fields.append(f"O={op_str}")
 
+        if msg_type == "SYNC_REQUEST":
+            line = f"{self.node_id} {arrow} {peer}: {display_type:<14} from_index={msg.get('from_index')}\n"
+            with open(self.messages_file, "a") as f:
+                f.write(line)
+            return
+        elif msg_type == "SYNC_RESPONSE":
+            line = f"{self.node_id} {arrow} {peer}: {display_type:<14} entries={len(msg.get('entries', []))}\n"
+            with open(self.messages_file, "a") as f:
+                f.write(line)
+            return
+
         line = f"{self.node_id} {arrow} {peer}: {display_type:<14} " + "   ".join(fields) + "\n"
         with open(self.messages_file, "a") as f:
             f.write(line)
+        
+        
 
     def sync_files(self):
         """Rewrite playlist_k.txt and changes_k.log from current committed changelog."""
@@ -179,7 +192,10 @@ class StudentNode:
             self.paused = True
         elif cmd == "CLI_RESUME":
             self.paused = False
-            # TODO: Trigger log catch-up/sync here upon resuming
+            await self.broadcast({
+                "type": "SYNC_REQUEST",
+                "from_index": self.next_log_index(),
+            })
         elif cmd == "CLI_PROPOSE":
             if self.paused:
                 return
@@ -342,7 +358,37 @@ class StudentNode:
                 prop["vote_timer"].cancel()
             prop["phase"] = "FAILED"
             self.active_proposals.pop(log_index, None)
-    
+
+    async def handle_accept(self, msg: dict):
+        """Phase 2b: Accept if ballot_num >= current promised ballot for log_index."""
+        ballot_num = msg["ballot_num"]
+        log_index = msg["log_index"]
+        op = msg["op"]
+        song = msg["song"]
+        sender = msg["sender"]
+
+        self.highest_ballot_seen[log_index] = max(
+            ballot_num,
+            self.highest_ballot_seen.get(log_index, 0),
+        )
+
+        # Do not overwrite an already committed log entry
+        if log_index in self.changelog:
+            return
+
+        current_promised = self.promised.get(log_index, -1)
+        if ballot_num >= current_promised:
+            self.promised[log_index] = ballot_num
+            self.accepted[log_index] = (ballot_num, (op, song))
+
+            await self.send_peer_message(sender, {
+                "type": "ACCEPTED",
+                "ballot_num": ballot_num,
+                "log_index": log_index,
+                "op": op,
+                "song": song,
+            })
+
     async def handle_accepted(self, msg: dict):
         """Collect ACCEPTED messages and broadcast DECIDE once quorum is reached."""
         ballot_num = msg["ballot_num"]
@@ -440,6 +486,44 @@ class StudentNode:
                 "type": "SYNC_REQUEST",
                 "from_index": self.next_log_index(),
             })
+    async def handle_sync_request(self, msg: dict):
+        """Send all committed changelog entries starting from from_index to the requester."""
+        sender = msg["sender"]
+        if sender == self.node_id:
+            return
+
+        from_index = msg.get("from_index", 0)
+        entries = [
+            [idx, op, song]
+            for idx, (op, song) in sorted(self.changelog.items())
+            if idx >= from_index
+        ]
+
+        if entries:
+            await self.send_peer_message(sender, {
+                "type": "SYNC_RESPONSE",
+                "entries": entries,
+            })
+
+    async def handle_sync_response(self, msg: dict):
+        """Merge missing committed entries into changelog and update files."""
+        entries = msg.get("entries", [])
+        updated = False
+
+        for idx, op, song in entries:
+            if idx not in self.changelog:
+                self.changelog[idx] = (op, song)
+                updated = True
+
+                # Clean up any active proposal for this now-decided index
+                proposal = self.active_proposals.pop(idx, None)
+                if proposal is not None:
+                    timer = proposal.get("vote_timer")
+                    if timer is not None and not timer.done():
+                        timer.cancel()
+
+        if updated:
+            self.sync_files()
     
     async def handle_peer_message(self, msg: dict):
         msg_type = msg.get("type")
@@ -452,15 +536,15 @@ class StudentNode:
         elif msg_type == "VOTE_REPLY":
             await self.handle_vote_reply(msg)
         elif msg_type == "ACCEPT":
-            pass
+            await self.handle_accept(msg)
         elif msg_type == "ACCEPTED":
             await self.handle_accepted(msg)
         elif msg_type == "DECIDE":
             await self.handle_decide(msg)
         elif msg_type == "SYNC_REQUEST":
-            pass
+            await self.handle_sync_request(msg)
         elif msg_type == "SYNC_RESPONSE":
-            pass
+            await self.handle_sync_response(msg)
 
     async def run(self):
         server = await asyncio.start_server(self.handle_connection, host, self.port)
