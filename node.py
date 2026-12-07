@@ -83,7 +83,7 @@ class StudentNode:
         """Rewrite playlist_k.txt and changes_k.log from current committed changelog."""
         self.playlist.clear()
         with open(self.changes_file, "w") as f:
-            for idx in sorted(self.changelog.keys()):
+            for idx in range(self.next_log_index()):
                 op, song = self.changelog[idx]
                 f.write(f"{idx} {op} {song}\n")
                 if op == "ADD":
@@ -343,6 +343,104 @@ class StudentNode:
             prop["phase"] = "FAILED"
             self.active_proposals.pop(log_index, None)
     
+    async def handle_accepted(self, msg: dict):
+        """Collect ACCEPTED messages and broadcast DECIDE once quorum is reached."""
+        ballot_num = msg["ballot_num"]
+        log_index = msg["log_index"]
+        sender = msg["sender"]
+        op = msg["op"]
+        song = msg["song"]
+
+        # Update highest ballot seen
+        self.highest_ballot_seen[log_index] = max(
+            ballot_num,
+            self.highest_ballot_seen.get(log_index, 0)
+        )
+
+        # Ignore if this index is already decided
+        if log_index in self.changelog:
+            return
+
+        # Find the active proposal for this log index
+        proposal = self.active_proposals.get(log_index)
+
+        if proposal is None:
+            return
+
+        # Ignore responses for a different ballot
+        if proposal["ballot_num"] != ballot_num:
+            return
+
+        # Only process ACCEPTED during the ACCEPT phase
+        if proposal["phase"] != "ACCEPT":
+            return
+
+        # Make sure the accepted operation matches our proposal
+        if proposal["op"] != op or proposal["song"] != song:
+            return
+
+        # Only count valid participants
+        if sender not in node_ids:
+            return
+
+        # Record the acceptance
+        proposal["accepts"].add(sender)
+
+        # Check whether the accept quorum has been reached
+        if len(proposal["accepts"]) >= accept_quorum:
+            proposal["phase"] = "DECIDE"
+
+            await self.broadcast({
+                "type": "DECIDE",
+                "ballot_num": ballot_num,
+                "log_index": log_index,
+                "op": op,
+                "song": song,
+            })
+
+    async def handle_decide(self, msg: dict):
+        """Commit the decided operation and update the replicated state."""
+        ballot_num = msg["ballot_num"]
+        log_index = msg["log_index"]
+        op = msg["op"]
+        song = msg["song"]
+
+        # Update highest ballot seen
+        self.highest_ballot_seen[log_index] = max(
+            ballot_num,
+            self.highest_ballot_seen.get(log_index, 0)
+        )
+
+        # Never overwrite an already decided operation
+        if log_index in self.changelog:
+            return
+
+        # Check whether earlier log entries are missing
+        missing_entries = log_index > self.next_log_index()
+
+        # Commit the operation to the changelog
+        self.changelog[log_index] = (op, song)
+
+        # Remove any active proposal for this index
+        proposal = self.active_proposals.pop(log_index, None)
+
+        # Cancel the voting timer if it is still running
+        if proposal is not None:
+            timer = proposal.get("vote_timer")
+
+            if timer is not None and not timer.done():
+                timer.cancel()
+
+        # Update playlist and changelog files
+        self.sync_files()
+
+        # Request missing entries if this decision arrived out of order
+        if missing_entries:
+            await self.broadcast({
+                "type": "SYNC_REQUEST",
+                "from_index": self.next_log_index(),
+            })
+    
     async def handle_peer_message(self, msg: dict):
         msg_type = msg.get("type")
         if msg_type == "PREPARE":
@@ -356,9 +454,9 @@ class StudentNode:
         elif msg_type == "ACCEPT":
             pass
         elif msg_type == "ACCEPTED":
-            pass
+            await self.handle_accepted(msg)
         elif msg_type == "DECIDE":
-            pass
+            await self.handle_decide(msg)
         elif msg_type == "SYNC_REQUEST":
             pass
         elif msg_type == "SYNC_RESPONSE":
