@@ -236,6 +236,17 @@ class StudentNode:
         if ballot_num > self.highest_ballot_seen.get(log_index, 0):
             self.highest_ballot_seen[log_index] = ballot_num
 
+        if log_index in self.changelog:
+            op, song = self.changelog[log_index]
+            await self.send_peer_message(sender, {
+                "type": "DECIDE",
+                "ballot_num": self.promised.get(log_index, ballot_num),
+                "log_index": log_index,
+                "op": op,
+                "song": song,
+            })
+            return
+
         current_promised = self.promised.get(log_index, -1)
         if ballot_num > current_promised:
             self.promised[log_index] = ballot_num

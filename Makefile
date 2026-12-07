@@ -19,8 +19,8 @@ resume:
 	@$(PYTHON) client.py resume $(NODE)
 
 killall:
-	@-pkill -f "node.py" || true
-	@echo "Killed all running studednt processes"
+	@-pkill -f "[n]ode.py" || true
+	@echo "Killed all running student processes"
 
 clean:
 	@rm -f playlist_*.txt changes_*.log messages_*.log
