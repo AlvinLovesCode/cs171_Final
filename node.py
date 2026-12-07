@@ -189,7 +189,6 @@ class StudentNode:
                 return
             await self.start_proposal(op, song)
 
-    # ---------------- Paxos Stubs (TODO) ----------------
 
     async def start_proposal(self, op: str, song: int):
         """Phase 1a: Pick smallest undecided log_index and higher ballot_num, broadcast PREPARE."""
@@ -237,17 +236,123 @@ class StudentNode:
                 "accept_num": accept_num,
                 "accept_op": accept_op,
             })
+    async def handle_promise(self, msg: dict):
+        """Phase 2a: Collect PROMISEs; adopt highest accepted op or start voting."""
+        log_index = msg["log_index"]
+        ballot_num = msg["ballot_num"]
+        sender = msg["sender"]
+
+        prop = self.active_proposals.get(log_index)
+        if not prop or prop["ballot_num"] != ballot_num or prop["phase"] != "PREPARE":
+            return
+
+        prop["promises"][sender] = (msg.get("accept_num"), msg.get("accept_op"))
+
+        if len(prop["promises"]) >= promise_quorum:
+            # Check if any peer already accepted an operation for this log_index
+            accepted_entries = [
+                (a_num, a_op)
+                for a_num, a_op in prop["promises"].values()
+                if a_num is not None and a_op is not None
+            ]
+
+            if accepted_entries:
+                # Adopt the operation with the highest accept_num and skip straight to ACCEPT
+                _, best_op = max(accepted_entries, key=lambda x: x[0])
+                prop["op"], prop["song"] = best_op[0], best_op[1]
+                prop["phase"] = "ACCEPT"
+
+                await self.broadcast({
+                    "type": "ACCEPT",
+                    "ballot_num": ballot_num,
+                    "log_index": log_index,
+                    "op": prop["op"],
+                    "song": prop["song"],
+                })
+            else:
+                # No prior accepted op: gather votes before proceeding
+                prop["phase"] = "VOTE"
+                prop["vote_timer"] = asyncio.create_task(
+                    self._vote_timeout(log_index, ballot_num)
+                )
+
+                await self.broadcast({
+                    "type": "VOTE_REQUEST",
+                    "ballot_num": ballot_num,
+                    "log_index": log_index,
+                    "op": prop["op"],
+                    "song": prop["song"],
+                })
+
+    async def _vote_timeout(self, log_index: int, ballot_num: int):
+        """Abort proposal if enough YES votes are not gathered within vote_timeout seconds."""
+        try:
+            await asyncio.sleep(vote_timeout)
+            prop = self.active_proposals.get(log_index)
+            if prop and prop["ballot_num"] == ballot_num and prop["phase"] == "VOTE":
+                prop["phase"] = "FAILED"
+                self.active_proposals.pop(log_index, None)
+        except asyncio.CancelledError:
+            pass
+
+    async def handle_vote_request(self, msg: dict):
+        """Evaluate song preference and reply with YES or NO."""
+        vote = get_votes(self.node_id, msg["song"], msg["op"])
+
+        await self.send_peer_message(msg["sender"], {
+            "type": "VOTE_REPLY",
+            "ballot_num": msg["ballot_num"],
+            "log_index": msg["log_index"],
+            "op": msg["op"],
+            "song": msg["song"],
+            "vote": vote,
+        })
+
+    async def handle_vote_reply(self, msg: dict):
+        """Tally votes: 3 YES -> broadcast ACCEPT; 3 NO -> abort proposal."""
+        log_index = msg["log_index"]
+        ballot_num = msg["ballot_num"]
+        sender = msg["sender"]
+        vote = msg["vote"]
+
+        prop = self.active_proposals.get(log_index)
+        if not prop or prop["ballot_num"] != ballot_num or prop["phase"] != "VOTE":
+            return
+
+        if vote == "YES":
+            prop["yes_votes"].add(sender)
+        else:
+            prop["no_votes"].add(sender)
+
+        if len(prop["yes_votes"]) >= vote_quorum:
+            if prop["vote_timer"]:
+                prop["vote_timer"].cancel()
+            prop["phase"] = "ACCEPT"
+
+            await self.broadcast({
+                "type": "ACCEPT",
+                "ballot_num": ballot_num,
+                "log_index": log_index,
+                "op": prop["op"],
+                "song": prop["song"],
+            })
+
+        elif len(prop["no_votes"]) >= vote_quorum:
+            if prop["vote_timer"]:
+                prop["vote_timer"].cancel()
+            prop["phase"] = "FAILED"
+            self.active_proposals.pop(log_index, None)
     
     async def handle_peer_message(self, msg: dict):
         msg_type = msg.get("type")
         if msg_type == "PREPARE":
-            pass
+            await self.handle_prepare(msg)
         elif msg_type == "PROMISE":
-            pass
+            await self.handle_promise(msg)
         elif msg_type == "VOTE_REQUEST":
-            pass
+            await self.handle_vote_request(msg)
         elif msg_type == "VOTE_REPLY":
-            pass
+            await self.handle_vote_reply(msg)
         elif msg_type == "ACCEPT":
             pass
         elif msg_type == "ACCEPTED":
